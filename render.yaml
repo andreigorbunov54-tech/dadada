@@ -1,0 +1,14 @@
+services:
+  - type: web
+    name: avtorb-bot
+    runtime: python
+    plan: free
+    buildCommand: ""
+    startCommand: python3 bot.py
+    envVars:
+      - key: BOT_TOKEN
+        sync: false
+      - key: OWNER_ID
+        sync: false
+      - key: GROUP_ID
+        sync: false
