@@ -3,7 +3,6 @@ services:
     name: avtorb-bot
     runtime: python
     plan: free
-    buildCommand: ""
     startCommand: python3 bot.py
     envVars:
       - key: BOT_TOKEN
