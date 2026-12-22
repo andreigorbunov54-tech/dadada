@@ -17,6 +17,7 @@ import json
 import os
 import sys
 import time
+import threading
 import urllib.parse
 import urllib.request
 
@@ -140,6 +141,16 @@ def format_card(d):
 
 def now_str():
     return time.strftime("%d.%m %H:%M")
+
+
+def lead_targets(cfg):
+    """кому уходит карточка: владельцу в личку и в группу"""
+    targets = []
+    if cfg.get("owner_id"):
+        targets.append(cfg["owner_id"])
+    if cfg.get("group_id") and cfg["group_id"] not in targets:
+        targets.append(cfg["group_id"])
+    return targets
 
 
 # ------------------------------------------------------------------ телеграм
@@ -334,12 +345,7 @@ class Bot:
         save_lead(d)
         line, full = format_card(d)
 
-        targets = []
-        if self.cfg.get("owner_id"):
-            targets.append(self.cfg["owner_id"])
-        if self.cfg.get("group_id") and self.cfg["group_id"] not in targets:
-            targets.append(self.cfg["group_id"])
-        for t in targets:
+        for t in lead_targets(self.cfg):
             self.tg.send(t, "НОВАЯ ЗАЯВКА\n\n" + full)
 
         self.tg.send(chat_id, DONE)
@@ -441,23 +447,112 @@ def selftest():
     return 0 if ok else 1
 
 
-def start_health_server():
-    """тихий HTTP-порт: нужен, чтобы бесплатный хостинг считал сервис живым.
+# ------------------------------------------------------------------ заявки с сайта
+_ip_hits = {}
+_ip_lock = threading.Lock()
+
+
+def _clean(v, limit=200):
+    return str(v or "").replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
+def site_lead(bot, payload, ip=""):
+    """заявка с сайта: проверка, сохранение, карточка в личку и в группу.
+    Возвращает (http-код, ответ для браузера)."""
+    now = time.time()
+    with _ip_lock:
+        hits = [t for t in _ip_hits.get(ip, []) if now - t < 600]
+        if len(hits) >= 5:
+            return 429, {"ok": False, "error": "too many requests"}
+        _ip_hits[ip] = hits + [now]
+        if len(_ip_hits) > 500:
+            _ip_hits.clear()
+
+    if payload.get("company"):            # ловушка для роботов: на сайте поле скрыто
+        return 200, {"ok": True, "id": "—"}
+
+    name = _clean(payload.get("name"), 60)
+    contact = _clean(payload.get("contact"), 120)
+    city = _clean(payload.get("city"), 60)
+    if not name or not contact or not city:
+        return 400, {"ok": False, "error": "нужны имя, контакт и город"}
+
+    d = {
+        "id": next_lead_id(),
+        "car": _clean(payload.get("model"), 120) or "не указано",
+        "budget": _clean(payload.get("budget"), 40) or "не указано",
+        "city": city,
+        "contact": "%s · %s" % (contact, name),
+        "when": _clean(payload.get("when"), 40) or "не указано",
+        "source": "site",
+        "time": now_str(),
+    }
+    save_lead(d)
+    line, full = format_card(d)
+    text = "НОВАЯ ЗАЯВКА С САЙТА\n\n" + full
+    for t in lead_targets(bot.cfg):
+        bot.tg.send(t, text)
+    print("  лид с сайта %s: %s" % (d["id"], line))
+    return 200, {"ok": True, "id": d["id"]}
+
+
+def start_health_server(bot=None):
+    """HTTP-порт: держит бесплатный хостинг живым и принимает заявки с сайта.
     Включается сам, если задана переменная PORT."""
     port = os.environ.get("PORT")
     if not port:
         return
     import http.server
-    import threading
+    import json as _json
 
     class H(http.server.BaseHTTPRequestHandler):
+        def _cors(self):
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header("Access-Control-Allow-Headers", "Content-Type")
+            self.send_header("Access-Control-Max-Age", "86400")
+
+        def _json(self, code, obj):
+            body = _json.dumps(obj, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self._cors()
+            self.end_headers()
+            self.wfile.write(body)
+
+        def do_OPTIONS(self):
+            self.send_response(204)
+            self._cors()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
         def do_GET(self):
             body = b"bot is alive"
             self.send_response(200)
             self.send_header("Content-Type", "text/plain; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
+            self._cors()
             self.end_headers()
             self.wfile.write(body)
+
+        def do_POST(self):
+            if not self.path.startswith("/lead"):
+                return self._json(404, {"ok": False, "error": "not found"})
+            if bot is None:
+                return self._json(503, {"ok": False, "error": "bot not ready"})
+            try:
+                size = int(self.headers.get("Content-Length") or 0)
+                if size > 8000:
+                    return self._json(413, {"ok": False, "error": "too big"})
+                payload = _json.loads(self.rfile.read(size).decode("utf-8") or "{}")
+                if not isinstance(payload, dict):
+                    raise ValueError("bad payload")
+            except Exception:
+                return self._json(400, {"ok": False, "error": "bad json"})
+            ip = self.headers.get("X-Forwarded-For", self.client_address[0]).split(",")[0].strip()
+            code, out = site_lead(bot, payload, ip)
+            return self._json(code, out)
 
         def log_message(self, *a):
             pass
@@ -465,6 +560,7 @@ def start_health_server():
     srv = http.server.ThreadingHTTPServer(("0.0.0.0", int(port)), H)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     print("health-порт %s открыт" % port)
+    print("приём заявок с сайта: POST /lead")
 
 
 if __name__ == "__main__":
@@ -475,5 +571,6 @@ if __name__ == "__main__":
         print("Нет токена. Положите его в config.json (поле bot_token) "
               "или в переменную окружения BOT_TOKEN.")
         sys.exit(1)
-    start_health_server()
-    Bot(Tg(cfg["bot_token"]), cfg).run()
+    bot = Bot(Tg(cfg["bot_token"]), cfg)
+    start_health_server(bot)
+    bot.run()
